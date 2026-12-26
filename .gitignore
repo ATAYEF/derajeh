@@ -1,0 +1,20 @@
+# Private/local business data — never publish these files
+DATA/
+logs/
+config/.env
+.env
+
+# Generated portable build and downloads
+.dist/
+dist/
+build/
+.portable-build/
+.portable-build-cache/
+pdf_review_*/
+
+# Python caches and local tooling
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
