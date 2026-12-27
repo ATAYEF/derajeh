@@ -1,6 +1,6 @@
 /* پنل مدیریت مشتریان — React (UMD) + htm — بدون نیاز به ابزار build */
 "use strict";
-const { useState, useEffect, useMemo, useCallback } = React;
+const { useState, useEffect, useMemo, useCallback, useRef } = React;
 const html = htm.bind(React.createElement);
 const APP_ICON = "/favicon.svg?v=20261219-1";
 
@@ -1155,8 +1155,10 @@ function SettingsTip({ text }) {
   </span>`;
 }
 
-function SettingsPage({ me, toast }) {
+function SettingsPage({ me, toast, focusSection }) {
   const [data, loading, reload, error] = useFetch("/settings", [], (m) => toast(m, true));
+  const updateSectionRef = useRef(null);
+  const updateActionRef = useRef(null);
   const [update, setUpdate] = useState(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const checkUpdate = async () => {
@@ -1203,6 +1205,14 @@ function SettingsPage({ me, toast }) {
       });
     }
   }, [data]);
+
+  useEffect(() => {
+    if (!String(focusSection || "").startsWith("update") || !data || !updateSectionRef.current) return;
+    const section = updateSectionRef.current;
+    const action = updateActionRef.current;
+    section.scrollIntoView({ behavior: "smooth", block: "center" });
+    if (action) action.focus({ preventScroll: true });
+  }, [focusSection, data]);
 
   if (loading || error || !data || !form) return html`<${FetchState} loading=${loading || !error} error=${error} retry=${reload} />`;
   const v = data.values;
@@ -1273,7 +1283,7 @@ function SettingsPage({ me, toast }) {
     ${busy ? "در حال ذخیره..." : "ذخیره تنظیمات"}</button>`;
 
   return html`<div className="settings-grid">
-    <div className="toolbar settings-save">${saveButton}</div>
+    <div className="toolbar settings-save settings-save-top">${saveButton}</div>
     <div className="settings-status">
     <div className="card">
       <h2>سلامت ربات بله ${tip([
@@ -1315,11 +1325,11 @@ function SettingsPage({ me, toast }) {
       </div>
     </div>
 
-    <div className="card">
+    <div className=${"card settings-update-card" + (String(focusSection || "").startsWith("update") ? " settings-focus" : "")} ref=${updateSectionRef} tabIndex="-1">
       <h2>بروزرسانی برنامه ${tip("فایل‌های تغییرکرده از مخزن گیت‌هاب (شاخه main) دریافت و جایگزین می‌شوند؛ سپس برنامه دوباره اجرا می‌شود. پوشه‌های DATA، logs و فایل config/.env دست نمی‌خورند.")}</h2>
       <div className="row">
         ${update && !update.up_to_date && html`<button className="btn" disabled=${checkingUpdate} onClick=${applyUpdate}>دریافت و نصب بروزرسانی (${faDigits((update.changes || []).length)} فایل)</button>`}
-        <button className="btn ghost" disabled=${checkingUpdate} onClick=${checkUpdate}>
+        <button ref=${updateActionRef} className="btn ghost" disabled=${checkingUpdate} onClick=${checkUpdate}>
           ${checkingUpdate ? "در حال بررسی…" : "بررسی آخرین نسخه"}
         </button>
         ${update && html`<span className="note">نسخه فعلی: ${faDigits(update.current)} · آخرین نسخه: ${faDigits(update.latest)}</span>`}
@@ -1431,7 +1441,7 @@ function SettingsPage({ me, toast }) {
       </div>
     </div>
 
-    <div className="toolbar settings-save">
+    <div className="toolbar settings-save settings-save-bottom">
       ${saveButton}
       ${tip("همه مقادیر در فایل " + data.env_path + " ذخیره می‌شوند.")}
     </div>
@@ -1557,6 +1567,7 @@ function App() {
   const [me, setMe] = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [page, setPage] = useState("dashboard");
+  const [settingsFocus, setSettingsFocus] = useState("");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [openNavGroup, setOpenNavGroup] = useState("");
   const [pendingCount, setPendingCount] = useState(0);
@@ -1692,11 +1703,11 @@ function App() {
   else if (page === "archive") content = html`<${RequestsPage} mode="archive" toast=${toast.show} />`;
   else {
     const comp = (pageDef || visiblePages[0]).comp;
-    content = html`<${comp} me=${me} toast=${toast.show} />`;
+    content = html`<${comp} me=${me} toast=${toast.show} focusSection=${page === "settings" ? settingsFocus : ""} />`;
   }
 
   const activePage = pageDef || visiblePages[0];
-  const version = "1.3.0"; // هماهنگ با settings.APP_VERSION
+  const version = "1.3.1"; // هماهنگ با settings.APP_VERSION
 
   return html`<div className="layout">
     <div className="sidebar">
@@ -1743,7 +1754,7 @@ function App() {
             </svg>
           </button>`}
           ${me.role === "senior" && html`<button type="button" className="app-update-icon"
-            aria-label="بروزرسانی برنامه" title="بروزرسانی برنامه" onClick=${() => setPage("settings")}>
+            aria-label="بروزرسانی برنامه" title="بروزرسانی برنامه" onClick=${() => { setSettingsFocus("update:" + Date.now()); setPage("settings"); }}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"
               strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M20 11a8.1 8.1 0 0 0-14.7-4L3 10" /><path d="M3 4v6h6" />

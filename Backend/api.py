@@ -4,6 +4,7 @@
   reviewer = مدیر بررسی‌کننده | senior = مدیر ارشد
 """
 import csv
+import hashlib
 import io
 import json
 import ipaddress
@@ -1056,6 +1057,7 @@ _UPDATE_PROTECTED_TOP = {"DATA", "logs", ".git"}
 _UPDATE_PROTECTED_FILES = {"config/.env", ".env"}
 _UPDATE_MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 _UPDATE_USER_AGENT = "CustomerManagement-updater"
+_UPDATE_MANIFEST_NAME = "manifest.json"
 
 
 def _update_short(text, limit=240):
@@ -1066,6 +1068,20 @@ def _update_short(text, limit=240):
 def _update_read_version(source):
     match = _UPDATE_VERSION_RE.search(source or "")
     return match.group(1) if match else ""
+
+
+def _update_version_key(value):
+    """Return a comparable semantic-version tuple; unknown versions sort first."""
+    parts = re.findall(r"\d+", str(value or ""))
+    return tuple(int(part) for part in parts[:4]) or (0,)
+
+
+def _update_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _update_read_text(path):
@@ -1167,7 +1183,14 @@ def _update_git_apply(root, repo_url=None, branch=None):
 
 
 def _update_download(url, timeout=60):
-    request = urllib.request.Request(url, headers={"User-Agent": _UPDATE_USER_AGENT})
+    if str(url).lower().startswith(("http://", "https://")):
+        separator = "&" if "?" in url else "?"
+        url = url + separator + "update_cache=" + str(int(time.time() * 1000))
+    request = urllib.request.Request(url, headers={
+        "User-Agent": _UPDATE_USER_AGENT,
+        "Cache-Control": "no-cache, no-store",
+        "Pragma": "no-cache",
+    })
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             data = response.read(_UPDATE_MAX_ARCHIVE_BYTES + 1)
@@ -1177,6 +1200,41 @@ def _update_download(url, timeout=60):
     if len(data) > _UPDATE_MAX_ARCHIVE_BYTES:
         raise UpdateError("حجم آرشیو بروزرسانی بیش از حد مجاز است.")
     return data
+
+
+def _update_validate_manifest(source_root):
+    """Validate an optional release manifest against the extracted bytes."""
+    path = os.path.join(source_root, _UPDATE_MANIFEST_NAME)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8-sig") as fh:
+            manifest = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise UpdateError("مانیفست بروزرسانی معتبر نیست.") from exc
+    entries = manifest.get("files") if isinstance(manifest, dict) else manifest
+    if not isinstance(entries, list):
+        raise UpdateError("ساختار مانیفست بروزرسانی معتبر نیست.")
+    checked = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or not entry.get("path") or not re.fullmatch(r"[0-9a-fA-F]{64}", str(entry.get("sha256", ""))):
+            raise UpdateError("مانیفست بروزرسانی شامل رکورد نامعتبر است.")
+        rel = str(entry["path"]).replace("\\", "/")
+        if rel.startswith("/") or ".." in rel.split("/") or rel in checked:
+            raise UpdateError("مانیفست بروزرسانی شامل مسیر ناامن یا تکراری است.")
+        checked.add(rel)
+        candidate = os.path.join(source_root, *rel.split("/"))
+        if not os.path.isfile(candidate) or os.path.islink(candidate):
+            raise UpdateError("فایل ثبت‌شده در مانیفست وجود ندارد: " + rel)
+        actual = _update_sha256(candidate)
+        expected_size = entry.get("size")
+        try:
+            size_ok = expected_size is None or os.path.getsize(candidate) == int(expected_size)
+        except (TypeError, ValueError) as exc:
+            raise UpdateError("اندازهٔ فایل در مانیفست معتبر نیست: " + rel) from exc
+        if actual.lower() != str(entry["sha256"]).lower() or not size_ok:
+            raise UpdateError("هش فایل بروزرسانی با مانیفست برابر نیست: " + rel)
+    return manifest
 
 
 def _update_extract_archive(data, destination):
@@ -1243,6 +1301,7 @@ def _update_same_content(left, right):
 
 
 def _update_compare_tree(root, source_root):
+    _update_validate_manifest(source_root)
     repo_files = _update_source_files(source_root)
     changes = []
     for rel in sorted(repo_files):
@@ -1265,6 +1324,8 @@ def _update_compare_tree(root, source_root):
     latest = _update_read_version(_update_read_text(repo_files["Backend/settings.py"])) \
         if "Backend/settings.py" in repo_files else ""
     current = _update_current_version(root)
+    if _update_version_key(latest) < _update_version_key(current):
+        raise UpdateError("نسخهٔ دریافت‌شده قدیمی‌تر از نسخهٔ نصب‌شده است؛ بروزرسانی لغو شد.")
     return {
         "mode": "archive",
         "current": current,
@@ -1292,14 +1353,36 @@ def _update_archive_apply(root, url):
         if info["up_to_date"]:
             return dict(info, updated=False)
         repo_files = _update_source_files(source_root)
-        for change in info["changes"]:
-            rel = change["path"]
-            target = _update_local_path(root, rel)
-            real_target = os.path.realpath(target)
-            if real_target != real_root and not real_target.startswith(real_root + os.sep):
-                raise UpdateError("مسیر فایل بروزرسانی نامعتبر است: " + rel)
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            shutil.copy2(repo_files[rel], target)
+        backups = []
+        try:
+            for change in info["changes"]:
+                rel = change["path"]
+                target = _update_local_path(root, rel)
+                real_target = os.path.realpath(target)
+                if real_target != real_root and not real_target.startswith(real_root + os.sep):
+                    raise UpdateError("مسیر فایل بروزرسانی نامعتبر است: " + rel)
+                if os.path.isfile(target):
+                    backup = tempfile.NamedTemporaryFile(prefix="cm-update-backup-", delete=False)
+                    backup.close()
+                    shutil.copy2(target, backup.name)
+                    backups.append((target, backup.name))
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                shutil.copy2(repo_files[rel], target)
+        except Exception as exc:
+            for target, backup in reversed(backups):
+                try:
+                    shutil.copy2(backup, target)
+                except OSError:
+                    pass
+            if isinstance(exc, UpdateError):
+                raise
+            raise UpdateError("اعمال بروزرسانی ناقص بود و تغییرات بازگردانی شد.") from exc
+        finally:
+            for _, backup in backups:
+                try:
+                    os.unlink(backup)
+                except OSError:
+                    pass
     return dict(info, updated=True, up_to_date=True, behind=0)
 
 
@@ -1595,7 +1678,15 @@ def bootstrap(app: Starlette):
             return JSONResponse({"detail": "این IP به پنل دسترسی ندارد."}, status_code=403)
         return await call_next(request)
 
+    async def no_cache_ui(request, call_next):
+        response = await call_next(request)
+        if request.url.path in {"/", "/index.html", "/app.js", "/style.css"}:
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+            response.headers["Pragma"] = "no-cache"
+        return response
+
     app.add_middleware(BaseHTTPMiddleware, dispatch=restrict_panel_network)
+    app.add_middleware(BaseHTTPMiddleware, dispatch=no_cache_ui)
     app.mount("/api", Router(routes=routes), name="api")
     ui = settings.UI_DIR
     if os.path.isdir(ui):

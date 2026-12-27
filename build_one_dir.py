@@ -10,6 +10,18 @@ DIST = ROOT / "dist"
 TARGET = DIST / "CustomerManagement"
 ZIP = DIST / "CustomerManagement.zip"
 
+
+def validate_ui_bundle(target):
+    ui = target / "_internal" / "UI"
+    required = ("index.html", "app.js", "style.css")
+    missing = [name for name in required if not (ui / name).is_file()]
+    if missing:
+        raise RuntimeError("PyInstaller UI bundle is incomplete: " + ", ".join(missing))
+    index = (ui / "index.html").read_text(encoding="utf-8-sig")
+    if "app.js?v=" not in index or "style.css?v=" not in index:
+        raise RuntimeError("UI index.html is missing cache-busted asset versions")
+    return ui
+
 def main():
     try:
         import PyInstaller  # noqa: F401
@@ -22,6 +34,8 @@ def main():
     if not exe.exists():
         print("CustomerManagement.exe was not created")
         return 1
+    ui = validate_ui_bundle(TARGET)
+    print(f"UI bundle: {ui}")
     ZIP.unlink(missing_ok=True)
     with zipfile.ZipFile(ZIP, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for path in sorted(TARGET.rglob("*")):

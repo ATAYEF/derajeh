@@ -18,7 +18,7 @@ def app_root():
 ROOT = app_root()
 
 # نسخه برنامه — در پنل (نوار کناری و صفحه تنظیمات) نمایش داده می‌شود
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 DATA_DIR = os.path.join(ROOT, "DATA")
 BACKUP_DIR = os.path.join(DATA_DIR, "backups")
 EXPORT_DIR = os.path.join(DATA_DIR, "exports")
