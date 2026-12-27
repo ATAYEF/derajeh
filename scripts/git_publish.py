@@ -97,6 +97,21 @@ def _staged_changes(root):
     return changes
 
 
+def _verify_remote_tree(root, branch):
+    """Verify every committed remote blob matches the local publish bytes."""
+    ref = "refs/remotes/origin/" + branch
+    files = _git(root, "ls-tree", "-r", "--name-only", ref).stdout.splitlines()
+    for rel in files:
+        local = Path(root) / rel
+        if not local.is_file():
+            raise PublishError("فایل remote در محل انتشار وجود ندارد: " + rel)
+        remote_hash = _git(root, "rev-parse", ref + ":" + rel).stdout.strip()
+        local_hash = _git(root, "hash-object", str(local)).stdout.strip()
+        if remote_hash != local_hash:
+            raise PublishError("راستی‌آزمایی remote ناموفق بود: " + rel)
+    return len(files)
+
+
 def publish(root=None, message=None, repo_url=None, branch=None, dry_run=False):
     """ثبت و ارسال فقط فایل‌های تغییرکرده به مخزن GitHub.
 
@@ -138,8 +153,11 @@ def publish(root=None, message=None, repo_url=None, branch=None, dry_run=False):
     if push.returncode != 0:
         detail = (push.stderr or push.stdout or "").strip()
         raise PublishError("ارسال به GitHub ناموفق بود: " + detail)
+    _git(root, "fetch", "--quiet", "origin", branch, timeout=120)
+    verified_files = _verify_remote_tree(root, branch)
     return {"committed": staged, "pushed": True, "dry_run": False,
-            "ahead": ahead, "commit": commit, "message": text}
+            "ahead": ahead, "commit": commit, "message": text,
+            "verified_files": verified_files}
 
 
 def main(argv=None):

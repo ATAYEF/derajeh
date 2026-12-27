@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import ipaddress
+import logging
 import os
 import re
 import shutil
@@ -43,6 +44,7 @@ from .excel_manager import ExcelError
 from .utils import fa_to_en_digits, sanitize_cell
 
 routes = []
+_update_log = logging.getLogger("api.update")
 
 
 def route(path, method, **options):
@@ -1058,6 +1060,21 @@ _UPDATE_PROTECTED_FILES = {"config/.env", ".env"}
 _UPDATE_MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 _UPDATE_USER_AGENT = "CustomerManagement-updater"
 _UPDATE_MANIFEST_NAME = "manifest.json"
+_UPDATE_PROGRESS = {"stage": "idle", "percent": 0, "message": "", "updated_at": 0}
+_UPDATE_PROGRESS_LOCK = threading.Lock()
+
+
+def _update_set_progress(stage, percent, message=""):
+    with _UPDATE_PROGRESS_LOCK:
+        _UPDATE_PROGRESS.update({
+            "stage": stage, "percent": max(0, min(100, int(percent))),
+            "message": message, "updated_at": time.time(),
+        })
+
+
+def _update_get_progress():
+    with _UPDATE_PROGRESS_LOCK:
+        return dict(_UPDATE_PROGRESS)
 
 
 def _update_short(text, limit=240):
@@ -1153,6 +1170,8 @@ def _update_git_check(root, repo_url=None, branch=None):
     changes = _update_git_changes(root, "HEAD", "FETCH_HEAD") if behind else []
     latest = _update_read_version(_update_git(root, "show", "FETCH_HEAD:Backend/settings.py").stdout)
     current = _update_current_version(root)
+    if latest and _update_version_key(latest) < _update_version_key(current):
+        raise UpdateError("نسخهٔ دریافت‌شده قدیمی‌تر از نسخهٔ نصب‌شده است؛ بروزرسانی لغو شد.")
     return {
         "mode": "git",
         "current": current,
@@ -1183,23 +1202,35 @@ def _update_git_apply(root, repo_url=None, branch=None):
 
 
 def _update_download(url, timeout=60):
-    if str(url).lower().startswith(("http://", "https://")):
-        separator = "&" if "?" in url else "?"
-        url = url + separator + "update_cache=" + str(int(time.time() * 1000))
-    request = urllib.request.Request(url, headers={
-        "User-Agent": _UPDATE_USER_AGENT,
-        "Cache-Control": "no-cache, no-store",
-        "Pragma": "no-cache",
-    })
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            data = response.read(_UPDATE_MAX_ARCHIVE_BYTES + 1)
-    except (OSError, ValueError, urllib.error.URLError) as exc:
-        raise UpdateError("دریافت فایل‌های جدید از گیت‌هاب ناموفق بود: {}".format(
-            _update_short(str(exc)))) from exc
-    if len(data) > _UPDATE_MAX_ARCHIVE_BYTES:
-        raise UpdateError("حجم آرشیو بروزرسانی بیش از حد مجاز است.")
-    return data
+    last_error = None
+    for attempt in range(2):
+        request_url = url
+        if str(request_url).lower().startswith(("http://", "https://")):
+            separator = "&" if "?" in request_url else "?"
+            request_url += separator + "update_cache={}".format(int(time.time() * 1000))
+        request = urllib.request.Request(request_url, headers={
+            "User-Agent": _UPDATE_USER_AGENT,
+            "Cache-Control": "no-cache, no-store",
+            "Pragma": "no-cache",
+        })
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                data = response.read(_UPDATE_MAX_ARCHIVE_BYTES + 1)
+            if len(data) > _UPDATE_MAX_ARCHIVE_BYTES:
+                raise UpdateError("حجم آرشیو بروزرسانی بیش از حد مجاز است.")
+            _update_log.info("update download succeeded url=%s attempt=%s bytes=%s",
+                             url, attempt + 1, len(data))
+            return data
+        except UpdateError:
+            raise
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            last_error = exc
+            _update_log.warning("update download failed url=%s attempt=%s error=%s",
+                                url, attempt + 1, _update_short(str(exc)))
+            if attempt == 0:
+                time.sleep(0.2)
+    raise UpdateError("دریافت فایل‌های جدید از گیت‌هاب ناموفق بود: {}".format(
+        _update_short(str(last_error)))) from last_error
 
 
 def _update_validate_manifest(source_root):
@@ -1216,6 +1247,7 @@ def _update_validate_manifest(source_root):
     if not isinstance(entries, list):
         raise UpdateError("ساختار مانیفست بروزرسانی معتبر نیست.")
     checked = set()
+    _update_set_progress("verify", 35, "در حال بررسی یکپارچگی فایل‌ها")
     for entry in entries:
         if not isinstance(entry, dict) or not entry.get("path") or not re.fullmatch(r"[0-9a-fA-F]{64}", str(entry.get("sha256", ""))):
             raise UpdateError("مانیفست بروزرسانی شامل رکورد نامعتبر است.")
@@ -1228,12 +1260,20 @@ def _update_validate_manifest(source_root):
             raise UpdateError("فایل ثبت‌شده در مانیفست وجود ندارد: " + rel)
         actual = _update_sha256(candidate)
         expected_size = entry.get("size")
+        expected_size_value = None
         try:
-            size_ok = expected_size is None or os.path.getsize(candidate) == int(expected_size)
+            expected_size_value = None if expected_size is None else int(expected_size)
+            size_ok = expected_size_value is None or os.path.getsize(candidate) == expected_size_value
         except (TypeError, ValueError) as exc:
             raise UpdateError("اندازهٔ فایل در مانیفست معتبر نیست: " + rel) from exc
-        if actual.lower() != str(entry["sha256"]).lower() or not size_ok:
-            raise UpdateError("هش فایل بروزرسانی با مانیفست برابر نیست: " + rel)
+        expected_hash = str(entry["sha256"]).lower()
+        actual_size = os.path.getsize(candidate)
+        if actual.lower() != expected_hash or not size_ok:
+            _update_log.error(
+                "update manifest mismatch path=%s expected_size=%s actual_size=%s expected_sha256=%s actual_sha256=%s",
+                rel, expected_size_value, actual_size, expected_hash, actual,
+            )
+            raise UpdateError("اعتبارسنجی فایل بروزرسانی ناموفق بود؛ جزئیات در لاگ ثبت شد.")
     return manifest
 
 
@@ -1338,72 +1378,123 @@ def _update_compare_tree(root, source_root):
 
 
 def _update_archive_check(root, url):
-    data = _update_download(url)
-    with tempfile.TemporaryDirectory(prefix="cm-update-") as tmp:
-        source_root = _update_extract_archive(data, tmp)
-        return _update_compare_tree(root, source_root)
+    _update_set_progress("download", 10, "در حال دریافت بستهٔ بروزرسانی")
+    for attempt in range(2):
+        data = _update_download(url)
+        try:
+            with tempfile.TemporaryDirectory(prefix="cm-update-") as tmp:
+                source_root = _update_extract_archive(data, tmp)
+                return _update_compare_tree(root, source_root)
+        except UpdateError as exc:
+            if attempt == 0 and any(token in str(exc) for token in ("هش فایل", "مانیفست")):
+                _update_log.warning("manifest verification failed; retrying archive url=%s", url)
+                continue
+            raise
 
 
 def _update_archive_apply(root, url):
-    data = _update_download(url)
     real_root = os.path.realpath(root)
-    with tempfile.TemporaryDirectory(prefix="cm-update-") as tmp:
-        source_root = _update_extract_archive(data, tmp)
-        info = _update_compare_tree(root, source_root)
-        if info["up_to_date"]:
-            return dict(info, updated=False)
-        repo_files = _update_source_files(source_root)
-        backups = []
+    for attempt in range(2):
+        _update_set_progress("download", 10, "در حال دریافت بستهٔ بروزرسانی")
+        data = _update_download(url)
         try:
-            for change in info["changes"]:
-                rel = change["path"]
-                target = _update_local_path(root, rel)
-                real_target = os.path.realpath(target)
-                if real_target != real_root and not real_target.startswith(real_root + os.sep):
-                    raise UpdateError("مسیر فایل بروزرسانی نامعتبر است: " + rel)
-                if os.path.isfile(target):
-                    backup = tempfile.NamedTemporaryFile(prefix="cm-update-backup-", delete=False)
-                    backup.close()
-                    shutil.copy2(target, backup.name)
-                    backups.append((target, backup.name))
-                os.makedirs(os.path.dirname(target), exist_ok=True)
-                shutil.copy2(repo_files[rel], target)
-        except Exception as exc:
-            for target, backup in reversed(backups):
+            with tempfile.TemporaryDirectory(prefix="cm-update-") as tmp:
+                source_root = _update_extract_archive(data, tmp)
+                info = _update_compare_tree(root, source_root)
+                if info["up_to_date"]:
+                    _update_set_progress("complete", 100, "برنامه به‌روز است")
+                    return dict(info, updated=False)
+                repo_files = _update_source_files(source_root)
+                backups = []
+                created = []
                 try:
-                    shutil.copy2(backup, target)
-                except OSError:
-                    pass
-            if isinstance(exc, UpdateError):
-                raise
-            raise UpdateError("اعمال بروزرسانی ناقص بود و تغییرات بازگردانی شد.") from exc
-        finally:
-            for _, backup in backups:
-                try:
-                    os.unlink(backup)
-                except OSError:
-                    pass
-    return dict(info, updated=True, up_to_date=True, behind=0)
+                    _update_set_progress("install", 65, "در حال نصب فایل‌های بروزرسانی")
+                    for change in info["changes"]:
+                        rel = change["path"]
+                        target = _update_local_path(root, rel)
+                        real_target = os.path.realpath(target)
+                        if real_target != real_root and not real_target.startswith(real_root + os.sep):
+                            raise UpdateError("مسیر فایل بروزرسانی نامعتبر است: " + rel)
+                        if os.path.isfile(target):
+                            backup = tempfile.NamedTemporaryFile(prefix="cm-update-backup-", delete=False)
+                            backup.close()
+                            shutil.copy2(target, backup.name)
+                            backups.append((target, backup.name))
+                        else:
+                            created.append(target)
+                        os.makedirs(os.path.dirname(target), exist_ok=True)
+                        shutil.copy2(repo_files[rel], target)
+                except Exception as exc:
+                    for target, backup in reversed(backups):
+                        try:
+                            shutil.copy2(backup, target)
+                        except OSError:
+                            pass
+                    for target in reversed(created):
+                        try:
+                            if os.path.isfile(target):
+                                os.unlink(target)
+                        except OSError:
+                            pass
+                    if isinstance(exc, UpdateError):
+                        raise
+                    raise UpdateError("اعمال بروزرسانی ناقص بود و تغییرات بازگردانی شد.") from exc
+                finally:
+                    for _, backup in backups:
+                        try:
+                            os.unlink(backup)
+                        except OSError:
+                            pass
+                _update_set_progress("complete", 100, "بروزرسانی با موفقیت نصب شد")
+                return dict(info, updated=True, up_to_date=True, behind=0)
+        except UpdateError as exc:
+            if attempt == 0 and any(token in str(exc) for token in ("هش فایل", "مانیفست")):
+                _update_log.warning("manifest verification failed; retrying archive apply url=%s", url)
+                continue
+            raise
 
 
 def update_check(root=None, repo_url=None, branch=None, archive_url=None):
     """بررسی بروزرسانی از گیت‌هاب: current/latest/up_to_date/changes/mode."""
     root = os.path.abspath(root or settings.ROOT)
-    if _update_is_git_checkout(root):
-        return _update_git_check(root, repo_url, branch)
-    return _update_archive_check(root, archive_url or settings.GITHUB_ARCHIVE_URL)
+    _update_set_progress("checking", 5, "در حال بررسی نسخهٔ جدید")
+    try:
+        if _update_is_git_checkout(root):
+            result = _update_git_check(root, repo_url, branch)
+        else:
+            result = _update_archive_check(root, archive_url or settings.GITHUB_ARCHIVE_URL)
+        _update_log.info("update check current=%s latest=%s mode=%s changes=%s",
+                         result.get("current"), result.get("latest"),
+                         result.get("mode"), len(result.get("changes", [])))
+        return result
+    except UpdateError:
+        _update_log.exception("update check failed mode=%s", "git" if _update_is_git_checkout(root) else "archive")
+        raise
 
 
 def update_apply(root=None, repo_url=None, branch=None, archive_url=None):
     """دریافت و جایگزینی فایل‌های تغییرکرده از گیت‌هاب؛ خروجی شامل updated و changes."""
     root = os.path.abspath(root or settings.ROOT)
+    _update_set_progress("starting", 0, "بروزرسانی آغاز شد")
     if not _UPDATE_LOCK.acquire(blocking=False):
         raise UpdateError("بروزرسانی دیگری هم‌اکنون در حال اجراست؛ چند لحظه صبر کنید.")
     try:
         if _update_is_git_checkout(root):
-            return _update_git_apply(root, repo_url, branch)
-        return _update_archive_apply(root, archive_url or settings.GITHUB_ARCHIVE_URL)
+            _update_set_progress("download", 25, "در حال دریافت نسخهٔ جدید از مخزن")
+            result = _update_git_apply(root, repo_url, branch)
+        else:
+            result = _update_archive_apply(root, archive_url or settings.GITHUB_ARCHIVE_URL)
+        _update_set_progress("complete", 100, "بروزرسانی با موفقیت انجام شد" if result.get("updated") else "برنامه به‌روز است")
+        _update_log.info("update apply completed mode=%s updated=%s changes=%s",
+                         result.get("mode"), result.get("updated"),
+                         len(result.get("changes", [])))
+        return result
+    except UpdateError:
+        _update_log.exception("update apply failed root=%s", root)
+        raise
     finally:
+        if _update_get_progress().get("stage") not in {"complete", "idle"}:
+            _update_set_progress("failed", 0, "بروزرسانی ناموفق بود")
         _UPDATE_LOCK.release()
 
 
@@ -1435,6 +1526,12 @@ def api_updates_apply(request: Request):
         "current": result.get("current"),
         "latest": result.get("latest"),
     })
+
+
+@route('/updates/progress', 'GET')
+def api_updates_progress(request: Request):
+    admin_or_401(request)
+    return _json(_update_get_progress())
 
 
 @route('/settings/firewall-script', 'GET')

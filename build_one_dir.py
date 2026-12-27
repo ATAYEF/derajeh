@@ -1,4 +1,6 @@
 """Build the PyInstaller one-folder release for Windows."""
+import hashlib
+import json
 import shutil
 import subprocess
 import sys
@@ -9,6 +11,26 @@ ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "dist"
 TARGET = DIST / "CustomerManagement"
 ZIP = DIST / "CustomerManagement.zip"
+MANIFEST = TARGET / "manifest.json"
+
+
+def write_manifest(target):
+    entries = []
+    for path in sorted(target.rglob("*")):
+        if not path.is_file() or path.name == "manifest.json":
+            continue
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        entries.append({
+            "path": path.relative_to(target).as_posix(),
+            "size": path.stat().st_size,
+            "sha256": digest,
+        })
+    settings_path = ROOT / "Backend" / "settings.py"
+    source = settings_path.read_text(encoding="utf-8-sig")
+    version = next((line.split("=", 1)[1].strip().strip("\"'")
+                    for line in source.splitlines()
+                    if line.startswith("APP_VERSION") and "=" in line), "")
+    MANIFEST.write_text(json.dumps({"version": version, "files": entries}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
 def validate_ui_bundle(target):
@@ -35,7 +57,9 @@ def main():
         print("CustomerManagement.exe was not created")
         return 1
     ui = validate_ui_bundle(TARGET)
+    write_manifest(TARGET)
     print(f"UI bundle: {ui}")
+    print(f"Manifest: {MANIFEST}")
     ZIP.unlink(missing_ok=True)
     with zipfile.ZipFile(ZIP, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for path in sorted(TARGET.rglob("*")):

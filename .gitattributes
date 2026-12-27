@@ -1,0 +1,3 @@
+github_publish/** -text
+dist/** -text
+manifest.json -text

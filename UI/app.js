@@ -1161,24 +1161,35 @@ function SettingsPage({ me, toast, focusSection }) {
   const updateActionRef = useRef(null);
   const [update, setUpdate] = useState(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState(null);
+  const [updateConfirm, setUpdateConfirm] = useState(false);
   const checkUpdate = async () => {
     setCheckingUpdate(true);
     try { setUpdate(await api("/updates/check")); } catch (e) { toast(e.message, true); }
     finally { setCheckingUpdate(false); }
   };
   const applyUpdate = async () => {
-    if (!confirm("فایل‌های تغییرکرده از مخزن گیت دریافت و جایگزین می‌شوند. برنامه سپس راه‌اندازی مجدد خواهد شد. ادامه می‌دهید؟")) return;
+    setUpdateConfirm(true);
+  };
+  const startUpdate = async () => {
+    setUpdateConfirm(false);
     setCheckingUpdate(true);
+    setUpdateProgress({ stage: "starting", percent: 0, message: "در حال آغاز بروزرسانی" });
     toast("در حال دریافت فایل‌های جدید از گیت...");
+    const timer = setInterval(async () => {
+      try { setUpdateProgress(await api("/updates/progress")); } catch (_) { /* keep current progress */ }
+    }, 500);
     try {
       const res = await api("/updates/apply", { method: "POST", body: {} });
+      setUpdateProgress({ stage: "complete", percent: 100, message: "بروزرسانی با موفقیت انجام شد" });
       if (res.restarting) {
         toast("بروزرسانی انجام شد؛ برنامه در حال راه‌اندازی مجدد است...");
       } else {
         toast(res.updated ? "بروزرسانی انجام شد." : "برنامه به‌روز است.");
         setCheckingUpdate(false);
       }
-    } catch (e) { toast(e.message, true); setCheckingUpdate(false); }
+    } catch (e) { toast(e.message, true); setUpdateProgress({ stage: "failed", percent: 0, message: e.message }); setCheckingUpdate(false); }
+    finally { clearInterval(timer); }
   };
   const [form, setForm] = useState(null);
   const [token, setToken] = useState("");
@@ -1338,7 +1349,18 @@ function SettingsPage({ me, toast, focusSection }) {
       ${update && !update.up_to_date && html`<div className="note" style=${{ marginTop: "8px" }}>
         فایل‌های تغییرکرده: ${(update.changes || []).map((c) => html`<code key=${c.path} dir="ltr" style=${{ marginInlineEnd: "6px" }}>${c.status} ${c.path}</code>`)}
       </div>`}
+      ${updateProgress && checkingUpdate && html`<div className="update-progress" role="status" aria-live="polite" style=${{ marginTop: "12px" }}>
+        <div className="note">${updateProgress.message || "در حال بروزرسانی…"} · ${faDigits(updateProgress.percent || 0)}٪</div>
+        <progress max="100" value=${updateProgress.percent || 0} style=${{ width: "100%", marginTop: "6px" }}></progress>
+      </div>`}
     </div>
+    ${updateConfirm && html`<${Modal} title="تأیید بروزرسانی" onClose=${() => setUpdateConfirm(false)}>
+      <p>فایل‌های تغییرکرده دریافت و جایگزین می‌شوند و برنامه پس از نصب دوباره راه‌اندازی خواهد شد.</p>
+      <div className="foot">
+        <button type="button" className="btn" onClick=${startUpdate}>دریافت و نصب بروزرسانی</button>
+        <button type="button" className="btn ghost" onClick=${() => setUpdateConfirm(false)}>انصراف</button>
+      </div>
+    <//>`}
     </div>
 
     <div className="card">

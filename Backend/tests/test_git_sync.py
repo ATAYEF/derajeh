@@ -4,6 +4,7 @@
 اجرا:  python -m unittest Backend.tests.test_git_sync -v
 """
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -206,6 +207,36 @@ class TestArchiveUpdater(unittest.TestCase):
         with self.assertRaises(updater.UpdateError):
             updater.update_apply(self.root, archive_url=evil_url)
         self.assertFalse(os.path.exists(os.path.join(self.root, "..", "evil.txt")))
+
+    def test_manifest_mismatch_is_rejected_with_install_unchanged(self):
+        payload = b"print('v2')\n"
+        manifest = {"version": "1.3.0", "files": [{
+            "path": "run.py", "size": len(payload), "sha256": "0" * 64,
+        }]}
+        files = dict(self.files)
+        files["manifest.json"] = json.dumps(manifest).encode("utf-8")
+        make_tar_gz(self.tar, files)
+        with self.assertRaises(updater.UpdateError):
+            updater.update_apply(self.root, archive_url=self.url)
+        self.assertEqual(read(os.path.join(self.root, "run.py")), "print('v1')\n")
+
+    def test_two_consecutive_archive_updates_succeed(self):
+        first = os.path.join(self.tmp, "first.tar.gz")
+        second = os.path.join(self.tmp, "second.tar.gz")
+        make_tar_gz(first, {
+            "Backend/settings.py": settings_py("1.3.0"),
+            "run.py": "print('v2')\n",
+        })
+        make_tar_gz(second, {
+            "Backend/settings.py": settings_py("1.3.1"),
+            "run.py": "print('v3')\n",
+        })
+        first_url = "file:///" + first.replace("\\", "/").lstrip("/")
+        second_url = "file:///" + second.replace("\\", "/").lstrip("/")
+        self.assertTrue(updater.update_apply(self.root, archive_url=first_url)["updated"])
+        self.assertTrue(updater.update_apply(self.root, archive_url=second_url)["updated"])
+        self.assertEqual(read(os.path.join(self.root, "Backend/settings.py")), settings_py("1.3.1"))
+        self.assertEqual(read(os.path.join(self.root, "run.py")), "print('v3')\n")
 
     def test_frozen_layout_updates_internal_ui(self):
         # نسخهٔ PyInstaller: UI در _internal/UI است و پوشهٔ UI در ریشه وجود ندارد
